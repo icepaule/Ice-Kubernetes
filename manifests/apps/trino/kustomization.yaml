@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: apps
+resources:
+- secrets.yaml
+- postgres.yaml
+- hive-metastore-config.yaml
+- hive-metastore.yaml
+- trino-config.yaml
+- trino.yaml

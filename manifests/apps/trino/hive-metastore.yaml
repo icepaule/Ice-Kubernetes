@@ -1,0 +1,195 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hive-metastore
+  namespace: apps
+  labels:
+    app.kubernetes.io/name: hive-metastore
+    app.kubernetes.io/part-of: ice-kubernetes
+    app.kubernetes.io/component: trino-stack
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hive-metastore
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hive-metastore
+        app.kubernetes.io/part-of: ice-kubernetes
+        app.kubernetes.io/component: trino-stack
+    spec:
+      # apache/hive:4.0.0 ships as user `hive` (uid 1000) but the schema-init and
+      # main containers need to drop JARs into /opt/hive/lib (root-owned). Run the
+      # whole pod as root for write access.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        fsGroup: 0
+      initContainers:
+      # apache/hive:4.0.0 ships without the PostgreSQL JDBC driver and without
+      # the S3A bundle. Pull both into a shared volume that gets mounted onto
+      # /opt/hive/lib in the main container.
+      - name: fetch-jars
+        image: curlimages/curl:8.10.1
+        command:
+        - sh
+        - -c
+        - |
+          set -eux
+          cd /extra-jars
+          # Postgres JDBC driver — required by HMS to talk to its backend DB.
+          if [ ! -f postgresql-42.7.4.jar ]; then
+            curl -fsSL -o postgresql-42.7.4.jar \
+              https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+          fi
+          # hadoop-aws + matching aws-sdk-bundle — required for s3a:// URIs.
+          # Hive 4.0.0 bundles Hadoop 3.3.6, so pin the matching versions.
+          if [ ! -f hadoop-aws-3.3.6.jar ]; then
+            curl -fsSL -o hadoop-aws-3.3.6.jar \
+              https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.6/hadoop-aws-3.3.6.jar
+          fi
+          if [ ! -f aws-java-sdk-bundle-1.12.367.jar ]; then
+            curl -fsSL -o aws-java-sdk-bundle-1.12.367.jar \
+              https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.367/aws-java-sdk-bundle-1.12.367.jar
+          fi
+          ls -la
+        volumeMounts:
+        - name: extra-jars
+          mountPath: /extra-jars
+      # First-run schema bootstrap. Idempotent: schematool exits non-zero if
+      # schema already exists, so we wrap in `|| true` and rely on the main
+      # container to fail fast if the DB is genuinely broken.
+      - name: schema-init
+        image: apache/hive:4.0.0
+        command:
+        - bash
+        - -c
+        - |
+          set -eu
+          cp /extra-jars/postgresql-42.7.4.jar /opt/hive/lib/
+          cp /extra-jars/hadoop-aws-3.3.6.jar /opt/hive/lib/
+          cp /extra-jars/aws-java-sdk-bundle-1.12.367.jar /opt/hive/lib/
+          # Wait for postgres (bash /dev/tcp probe — no nc in the hive image).
+          for i in $(seq 1 60); do
+            if (echo > /dev/tcp/hive-metastore-postgres.apps.svc.cluster.local/5432) 2>/dev/null; then
+              echo "postgres up"; break
+            fi
+            echo "waiting for postgres ($i/60)"; sleep 2
+          done
+          # Initialise the metastore schema if not already present.
+          /opt/hive/bin/schematool -dbType postgres -initSchema -verbose || \
+            echo "schematool returned non-zero — assuming schema already exists"
+        env:
+        - name: SERVICE_NAME
+          value: metastore
+        - name: DB_DRIVER
+          value: postgres
+        - name: SERVICE_OPTS
+          value: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://hive-metastore-postgres.apps.svc.cluster.local:5432/metastore -Djavax.jdo.option.ConnectionUserName=hive -Djavax.jdo.option.ConnectionPassword=hivepw"
+        volumeMounts:
+        - name: extra-jars
+          mountPath: /extra-jars
+        - name: hive-config
+          mountPath: /opt/hive/conf/metastore-site.xml
+          subPath: metastore-site.xml
+        - name: hive-config
+          mountPath: /opt/hive/conf/core-site.xml
+          subPath: core-site.xml
+      containers:
+      - name: hive-metastore
+        image: apache/hive:4.0.0
+        command:
+        - bash
+        - -c
+        - |
+          set -eu
+          cp /extra-jars/postgresql-42.7.4.jar /opt/hive/lib/
+          cp /extra-jars/hadoop-aws-3.3.6.jar /opt/hive/lib/
+          cp /extra-jars/aws-java-sdk-bundle-1.12.367.jar /opt/hive/lib/
+          exec /entrypoint.sh
+        env:
+        - name: SERVICE_NAME
+          value: metastore
+        - name: DB_DRIVER
+          value: postgres
+        - name: SERVICE_OPTS
+          value: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://hive-metastore-postgres.apps.svc.cluster.local:5432/metastore -Djavax.jdo.option.ConnectionUserName=hive -Djavax.jdo.option.ConnectionPassword=hivepw"
+        ports:
+        - containerPort: 9083
+          name: thrift
+        volumeMounts:
+        - name: extra-jars
+          mountPath: /extra-jars
+        - name: hive-config
+          mountPath: /opt/hive/conf/metastore-site.xml
+          subPath: metastore-site.xml
+        - name: hive-config
+          mountPath: /opt/hive/conf/core-site.xml
+          subPath: core-site.xml
+        resources:
+          requests:
+            cpu: 200m
+            memory: 768Mi
+          limits:
+            memory: 1536Mi
+        readinessProbe:
+          tcpSocket:
+            port: thrift
+          initialDelaySeconds: 60
+          periodSeconds: 10
+        livenessProbe:
+          tcpSocket:
+            port: thrift
+          initialDelaySeconds: 180
+          periodSeconds: 30
+      volumes:
+      - name: extra-jars
+        emptyDir: {}
+      - name: hive-config
+        configMap:
+          name: hive-metastore-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-metastore
+  namespace: apps
+  labels:
+    app.kubernetes.io/name: hive-metastore
+    app.kubernetes.io/part-of: ice-kubernetes
+    app.kubernetes.io/component: trino-stack
+spec:
+  # Internal ClusterIP for Trino → HMS
+  type: ClusterIP
+  ports:
+  - port: 9083
+    targetPort: thrift
+    name: thrift
+  selector:
+    app.kubernetes.io/name: hive-metastore
+---
+# Optional LoadBalancer for external thrift access (e.g. Spark, Athena-compatible
+# tools running outside the cluster). Mentioned in the spec → 10.10.0.231.
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-metastore-lb
+  namespace: apps
+  labels:
+    app.kubernetes.io/name: hive-metastore
+    app.kubernetes.io/part-of: ice-kubernetes
+    app.kubernetes.io/component: trino-stack
+  annotations:
+    metallb.universe.tf/loadBalancerIPs: 10.10.0.252
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 9083
+    targetPort: thrift
+    name: thrift
+  selector:
+    app.kubernetes.io/name: hive-metastore

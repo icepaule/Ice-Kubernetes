@@ -1,0 +1,115 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: superset
+  namespace: apps
+  labels:
+    app.kubernetes.io/name: superset
+    app.kubernetes.io/part-of: ice-kubernetes
+    app.kubernetes.io/component: superset-stack
+spec:
+  replicas: 1
+  # Default RollingUpdate is fine — web is stateless once the metadata DB
+  # exists.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: superset
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: superset
+        app.kubernetes.io/part-of: ice-kubernetes
+        app.kubernetes.io/component: superset-stack
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: nuc-ha
+      initContainers:
+      # apache/superset:4.1.1 ships without psycopg2 (Postgres driver) and
+      # without trino. Install both into a shared user-site dir picked up by
+      # PYTHONUSERBASE.
+      - name: install-drivers
+        image: apache/superset:4.1.1
+        command: ["sh","-c","pip install --user --no-cache-dir psycopg2-binary trino sqlalchemy-trino"]
+        env:
+        - name: PYTHONUSERBASE
+          value: /app/.local
+        volumeMounts:
+        - name: pylocal
+          mountPath: /app/.local
+      containers:
+      - name: superset
+        image: apache/superset:4.1.1
+        command:
+        - gunicorn
+        - -w
+        - "4"
+        - -t
+        - "60"
+        - -b
+        - 0.0.0.0:8088
+        - "superset.app:create_app()"
+        ports:
+        - containerPort: 8088
+          name: http
+        env:
+        - name: PYTHONUSERBASE
+          value: /app/.local
+        envFrom:
+        - secretRef:
+            name: superset-secrets
+        volumeMounts:
+        - name: superset-config
+          mountPath: /app/pythonpath/superset_config.py
+          subPath: superset_config.py
+        - name: pylocal
+          mountPath: /app/.local
+        resources:
+          requests:
+            cpu: 200m
+            memory: 1Gi
+          limits:
+            memory: 2Gi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 90
+          periodSeconds: 30
+          timeoutSeconds: 5
+      volumes:
+      - name: superset-config
+        configMap:
+          name: superset-config
+      - name: pylocal
+        emptyDir: {}
+---
+# External LoadBalancer for the Superset web UI. MetalLB IP via annotation
+# only — setting both spec.loadBalancerIP and the annotation makes MetalLB
+# reject the service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: superset
+  namespace: apps
+  labels:
+    app.kubernetes.io/name: superset
+    app.kubernetes.io/part-of: ice-kubernetes
+    app.kubernetes.io/component: superset-stack
+  annotations:
+    metallb.universe.tf/loadBalancerIPs: 10.10.0.253
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 8088
+    targetPort: http
+    name: http
+  selector:
+    app.kubernetes.io/name: superset

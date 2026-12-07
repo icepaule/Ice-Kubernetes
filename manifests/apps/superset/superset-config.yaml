@@ -1,0 +1,68 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: superset-config
+  namespace: apps
+  labels:
+    app.kubernetes.io/name: superset
+    app.kubernetes.io/part-of: ice-kubernetes
+    app.kubernetes.io/component: superset-stack
+data:
+  # Mounted at /app/pythonpath/superset_config.py — Superset auto-imports any
+  # superset_config.py on PYTHONPATH at startup. All secrets come from env.
+  superset_config.py: |
+    import os
+
+    # ---- core ------------------------------------------------------------
+    SECRET_KEY = os.environ['SUPERSET_SECRET_KEY']
+
+    # Metadata DB — Superset's own state (dashboards, users, query history).
+    SQLALCHEMY_DATABASE_URI = (
+        "postgresql+psycopg2://"
+        f"{os.environ['POSTGRES_USER']}:{os.environ['POSTGRES_PASSWORD']}"
+        f"@superset-postgres.apps.svc.cluster.local:5432/{os.environ['POSTGRES_DB']}"
+    )
+
+    # ---- celery / redis --------------------------------------------------
+    REDIS_HOST = "superset-redis.apps.svc.cluster.local"
+    REDIS_PORT = 6379
+    REDIS_PASSWORD = os.environ['REDIS_PASSWORD']
+    REDIS_URL = f"redis://:{REDIS_PASSWORD}@{REDIS_HOST}:{REDIS_PORT}"
+
+    class CeleryConfig:
+        broker_url = f"{REDIS_URL}/0"
+        result_backend = f"{REDIS_URL}/1"
+        imports = ("superset.sql_lab", "superset.tasks.scheduler")
+        worker_prefetch_multiplier = 1
+        task_acks_late = False
+
+    CELERY_CONFIG = CeleryConfig
+
+    # General-purpose cache + dashboard/explore layer caches all on Redis.
+    CACHE_CONFIG = {
+        'CACHE_TYPE': 'RedisCache',
+        'CACHE_DEFAULT_TIMEOUT': 300,
+        'CACHE_KEY_PREFIX': 'superset_',
+        'CACHE_REDIS_URL': f"{REDIS_URL}/2",
+    }
+    DATA_CACHE_CONFIG = {
+        'CACHE_TYPE': 'RedisCache',
+        'CACHE_DEFAULT_TIMEOUT': 60 * 60 * 24,
+        'CACHE_KEY_PREFIX': 'superset_data_',
+        'CACHE_REDIS_URL': f"{REDIS_URL}/3",
+    }
+
+    # ---- features --------------------------------------------------------
+    FEATURE_FLAGS = {
+        'EMBEDDED_SUPERSET': True,
+        'DASHBOARD_RBAC': True,
+    }
+
+    # In-cluster URL Superset uses to reach itself when generating thumbnails
+    # / scheduled email reports via headless Chrome.
+    WEBDRIVER_BASEURL = 'http://superset.apps.svc.cluster.local:8088/'
+
+    # Homelab — long-running Trino queries are fine.
+    SQLLAB_TIMEOUT = 300
+    SUPERSET_WEBSERVER_TIMEOUT = 300

@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: apps
+resources:
+- secrets.yaml
+- postgres.yaml
+- redis.yaml
+- superset-config.yaml
+- superset-init-job.yaml
+- superset.yaml
+- superset-worker.yaml
+- superset-beat.yaml
